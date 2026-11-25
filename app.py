@@ -93,7 +93,12 @@ goout_sales_collection = None
 goout_sales_log_collection = None
 
 CANONICAL_BASE_URL = (os.environ.get("CANONICAL_BASE_URL") or "https://parties247-website.vercel.app").rstrip("/")
-INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY")
+# IndexNow (Bing, Yandex, Naver, Seznam...). The key is public by design: it is served
+# as a plain-text file at {INDEXNOW_SITE}/{key}.txt from parties247-website/public, so a
+# default lives here and the env var only overrides it. URLs are always reported on
+# INDEXNOW_SITE's host (the public site), whatever CANONICAL_BASE_URL is set to.
+INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY", "3fa5ac6c61880a6376d29e01f6e06bff")
+INDEXNOW_SITE = (os.environ.get("INDEXNOW_SITE") or "https://www.parties247.co.il").rstrip("/")
 INDEXNOW_ENDPOINT = os.environ.get("INDEXNOW_ENDPOINT", "https://api.indexnow.org/indexnow")
 INDEXNOW_KEY_LOCATION = os.environ.get("INDEXNOW_KEY_LOCATION")
 REVALIDATE_ENDPOINT = os.environ.get("REVALIDATE_ENDPOINT")
@@ -2019,35 +2024,54 @@ def build_ics(events: list[dict], title: str) -> str:
     return "\r\n".join(filter(None, lines)) + "\r\n"
 
 
-def notify_indexers(urls: list[str]):
-    unique = sorted({absolute_url(u) for u in urls if u})
-    if not unique:
-        return
-    payload = {
-        "urls": unique,
-        "timestamp": datetime.utcnow().isoformat(),
+def indexnow_urls(urls: Iterable[str]) -> list[str]:
+    """Absolute, de-duplicated URLs on INDEXNOW_SITE's host (IndexNow rejects a batch
+    whose URLs are on a different host than the key file). Accepts paths or absolute
+    URLs on any host; keeps path + query, drops fragments."""
+    out: set[str] = set()
+    for url in urls:
+        if not url:
+            continue
+        parsed = urlparse(url if "://" in url else "/" + url.lstrip("/"))
+        path = parsed.path or "/"
+        if path.strip("/") == "":
+            path = "/"
+        out.add(f"{INDEXNOW_SITE}{path}" + (f"?{parsed.query}" if parsed.query else ""))
+    return sorted(out)
+
+
+def build_indexnow_payload(urls: Iterable[str]) -> dict | None:
+    url_list = indexnow_urls(urls)[:10000]
+    if not INDEXNOW_KEY or not url_list:
+        return None
+    return {
+        "host": urlparse(INDEXNOW_SITE).netloc,
+        "key": INDEXNOW_KEY,
+        "keyLocation": INDEXNOW_KEY_LOCATION or f"{INDEXNOW_SITE}/{INDEXNOW_KEY}.txt",
+        "urlList": url_list,
     }
-    record_setting_hit("indexing:lastPing", {"urls": unique, "timestamp": payload["timestamp"]})
-    if INDEXNOW_KEY:
-        indexnow_payload = {
-            "host": urlparse(CANONICAL_BASE_URL).netloc,
-            "key": INDEXNOW_KEY,
-            "keyLocation": INDEXNOW_KEY_LOCATION or absolute_url("/indexnow.txt"),
-            "urlList": unique,
-        }
-        try:
-            requests.post(INDEXNOW_ENDPOINT, json=indexnow_payload, timeout=5)
-        except Exception as exc:  # pragma: no cover - network best effort
-            app.logger.warning(f"IndexNow ping failed: {exc}")
-    sitemap_url = build_canonical("sitemap_index")
-    for ping_url in (
-        f"https://www.google.com/ping?sitemap={quote_plus(sitemap_url)}",
-        f"https://www.bing.com/ping?sitemap={quote_plus(sitemap_url)}",
-    ):
-        try:
-            requests.get(ping_url, timeout=5)
-        except Exception as exc:  # pragma: no cover
-            app.logger.warning(f"Search engine ping failed: {exc}")
+
+
+def _post_indexnow(payload: dict):
+    try:
+        resp = requests.post(INDEXNOW_ENDPOINT, json=payload, timeout=10)
+        if resp.status_code >= 300:
+            app.logger.warning(f"IndexNow ping returned {resp.status_code}: {resp.text[:200]}")
+    except Exception as exc:  # pragma: no cover - network best effort
+        app.logger.warning(f"IndexNow ping failed: {exc}")
+
+
+def notify_indexers(urls: list[str]):
+    """Tell IndexNow engines these URLs changed. Best effort, off the request thread.
+    (The old google.com/bing.com sitemap ping endpoints were retired by both engines.)"""
+    payload = build_indexnow_payload(urls)
+    if payload is None:
+        return
+    record_setting_hit(
+        "indexing:lastPing",
+        {"urls": payload["urlList"][:50], "count": len(payload["urlList"]), "timestamp": datetime.utcnow().isoformat()},
+    )
+    threading.Thread(target=_post_indexnow, args=(payload,), daemon=True).start()
 
 
 def trigger_revalidation(paths: list[str]):
@@ -9022,13 +9046,22 @@ def _log_listing_changes(rows: list[dict]):
 
 def _revalidate_parties(parties: list[dict]):
     paths: set[str] = set()
+    event_pages: set[str] = set()
     for party in parties:
         try:
-            paths.update(event_related_paths(normalize_event(party)))
+            event = normalize_event(party)
+            paths.update(event_related_paths(event))
+            if event.get("slug"):
+                event_pages.add(f"/event/{event['slug']}")
         except Exception:
             continue
     if paths:
         trigger_revalidation(sorted(paths)[:300])
+    if event_pages:
+        # Only the event pages themselves: the listing pages these feed are covered
+        # by the sitemap, and event_related_paths' /city/, /venue/, /date/ routes
+        # don't exist on the site.
+        notify_indexers(sorted(event_pages))
 
 
 def compute_listing_sync(party: dict, item: dict, zero_rules: dict, now_iso: str) -> dict:

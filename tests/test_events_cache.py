@@ -165,3 +165,30 @@ def test_carousels_endpoint_caches_and_invalidates(monkeypatch):
     assert status1 == 200 and status2 == 200
     assert len(res1) == 1 and res1[0]["title"] == "Hot"
     assert calls["n"] == 1
+
+
+def test_parties_compact_param_strips_description_for_nextjs_cache_limit(monkeypatch):
+    coll = _CountingPartiesCollection([
+        {
+            "_id": "p1",
+            "name": "Big Description Party",
+            "slug": "big-party",
+            "date": "2099-12-04T23:00:00",
+            "description": "long text " * 200,
+        }
+    ])
+    monkeypatch.setattr(app, "parties_collection", coll)
+    monkeypatch.setattr(app, "settings_collection", types.SimpleNamespace(find_one=lambda q: None))
+
+    flask_request = sys.modules["flask"].request
+    monkeypatch.setattr(flask_request, "args", {"compact": "1"})
+    compact_items, status, _ = app.get_parties()
+    assert status == 200
+    assert "description" not in compact_items[0]
+    assert compact_items[0]["slug"] == "big-party"
+
+    monkeypatch.setattr(flask_request, "args", {})
+    full_items, status2, _ = app.get_parties()
+    assert status2 == 200
+    assert "description" in full_items[0]
+

@@ -6500,6 +6500,10 @@ def get_parties():
         # against Render's bandwidth quota every time. Cache-Control here
         # mirrors PARTIES_CACHE_TTL_SECONDS so it's never staler than the
         # in-process cache already backing this data.
+        compact = str(request.args.get("compact") or "").lower() in {"1", "true", "yes", "on"}
+        if compact:
+            items = [{k: v for k, v in p.items() if k != "description"} for p in items]
+
         return json_response(items, cache_seconds=PARTIES_CACHE_TTL_SECONDS)
     except Exception as e:
         app.logger.error(f"Error fetching parties: {e}")

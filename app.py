@@ -374,11 +374,15 @@ def append_affiliate_param(url: str | None, referral: str | None) -> str | None:
 # TTL default is deliberately short (well under the 30-minute price-scan
 # cadence and every frontend page's own revalidate window) so this is a
 # concurrency shock absorber, not a source of stale data.
-PARTIES_CACHE_TTL_SECONDS = int(os.environ.get("PARTIES_CACHE_TTL_SECONDS", "20"))
-REFERRAL_CACHE_TTL_SECONDS = int(os.environ.get("REFERRAL_CACHE_TTL_SECONDS", "20"))
+PARTIES_CACHE_TTL_SECONDS = int(os.environ.get("PARTIES_CACHE_TTL_SECONDS", "60"))
+REFERRAL_CACHE_TTL_SECONDS = int(os.environ.get("REFERRAL_CACHE_TTL_SECONDS", "60"))
 
 _parties_cache: dict[str, dict] = {}
 _parties_cache_lock = threading.Lock()
+_raw_parties_lock = threading.Lock()
+_events_bundle_lock = threading.Lock()
+_carousels_cache: dict = {"items": None, "fetched_at": 0.0}
+_carousels_cache_lock = threading.Lock()
 _REFERRAL_UNSET = object()  # distinct from "fetched, and it's genuinely unset"
 _referral_cache: dict = {"value": _REFERRAL_UNSET, "fetched_at": 0.0}
 _referral_cache_lock = threading.Lock()
@@ -394,7 +398,57 @@ def _find_parties(query: dict):
     try:
         return parties_collection.find(query, _PARTY_LIST_PROJECTION)
     except TypeError:  # pragma: no cover - simple test stubs without a projection arg
-        return parties_collection.find(query)
+        try:
+            return parties_collection.find(query)
+        except TypeError:  # pragma: no cover - 0-arg test stubs
+            return parties_collection.find()
+
+
+def _load_raw_all_parties() -> list[dict]:
+    """Single-flight raw read of all parties (without `source`), shared by both
+    `_fetch_parties_cached({})` and `all_events()`/`find_event_by_slug()`.
+    Stored inside `_parties_cache` so every `_parties_cache.clear()` invalidates
+    it atomically. Callers must copy before mutating."""
+    if parties_collection is None:
+        return []
+    now = time.monotonic()
+    cached = _parties_cache.get("__raw_all__")
+    if cached and now - cached["fetched_at"] < PARTIES_CACHE_TTL_SECONDS:
+        return cached["docs"]
+
+    with _raw_parties_lock:
+        cached = _parties_cache.get("__raw_all__")
+        if cached and time.monotonic() - cached["fetched_at"] < PARTIES_CACHE_TTL_SECONDS:
+            return cached["docs"]
+
+        cursor = _find_parties({})
+        try:
+            raw_iter = cursor.sort("date", 1)
+        except (AttributeError, TypeError):
+            raw_iter = cursor
+
+        docs = []
+        by_id: dict[str, dict] = {}
+        by_slug: dict[str, dict] = {}
+        for raw in raw_iter:
+            if not isinstance(raw, dict):
+                continue
+            doc = dict(raw)
+            if "_id" in doc and doc["_id"] is not None:
+                doc["_id"] = str(doc["_id"])
+                by_id[doc["_id"]] = doc
+            slug_val = sanitize_analytics_text(doc.get("slug"))
+            if slug_val:
+                by_slug.setdefault(slug_val, doc)
+            docs.append(doc)
+
+        _parties_cache["__raw_all__"] = {
+            "docs": docs,
+            "by_id": by_id,
+            "by_slug": by_slug,
+            "fetched_at": time.monotonic(),
+        }
+        return docs
 
 
 def _public_party(party: dict) -> dict:
@@ -536,8 +590,17 @@ def _fetch_parties_cached(query: dict, include_hidden: bool = False) -> list[dic
             return cached[view]
 
         referral = default_referral_code()
+        if not query:
+            source_iter = (dict(d) for d in _load_raw_all_parties())
+        else:
+            cursor = _find_parties(query)
+            try:
+                source_iter = cursor.sort("date", 1)
+            except (AttributeError, TypeError):
+                source_iter = cursor
         docs = []
-        for party in _find_parties(query).sort("date", 1):
+        for party in source_iter:
+            party = dict(party)
             party["_id"] = str(party["_id"])
             slug = party.get("slug") or slugify_value(party.get("name"))
             party["slug"] = slug or ""
@@ -703,6 +766,7 @@ try:
         partialFilterExpression={"goOutUrl": {"$exists": True, "$type": "string"}}
     )
     ensure_index(parties_collection, [("date", 1)], name="date_asc")
+    ensure_index(parties_collection, [("slug", 1)], name="party_slug")
 
     ensure_index(carousels_collection, [("title", 1)], name="title_asc")
     ensure_index(carousels_collection, [("order", 1)], name="carousel_order_asc")
@@ -958,6 +1022,15 @@ def fetch_all_documents(coll: Collection | None, projection: dict | None = None)
 def find_party_for_analytics(party_id: str | None, party_slug: str | None) -> dict | None:
     if parties_collection is None:
         return None
+    # Fast path: serve from the warm in-process raw cache with zero Atlas round-trips.
+    raw_cached = _parties_cache.get("__raw_all__")
+    if raw_cached and time.monotonic() - raw_cached["fetched_at"] < PARTIES_CACHE_TTL_SECONDS:
+        if party_id and str(party_id) in raw_cached["by_id"]:
+            return raw_cached["by_id"][str(party_id)]
+        clean_slug = sanitize_analytics_text(party_slug)
+        if clean_slug and clean_slug in raw_cached["by_slug"]:
+            return raw_cached["by_slug"][clean_slug]
+
     queries = []
     if party_id:
         try:
@@ -974,9 +1047,12 @@ def find_party_for_analytics(party_id: str | None, party_slug: str | None) -> di
             continue
         seen.add(key)
         try:
-            doc = parties_collection.find_one(query)
-        except TypeError:  # pragma: no cover - compatibility with tests
-            doc = None
+            doc = parties_collection.find_one(query, _PARTY_LIST_PROJECTION)
+        except TypeError:  # pragma: no cover - 1-arg test stubs
+            try:
+                doc = parties_collection.find_one(query)
+            except Exception:
+                doc = None
         except Exception as exc:
             app.logger.warning(f"Failed to lookup party for analytics: {exc}")
             doc = None
@@ -984,13 +1060,13 @@ def find_party_for_analytics(party_id: str | None, party_slug: str | None) -> di
             return doc
     if not queries:
         return None
-    for doc in fetch_all_documents(parties_collection):
-        if not isinstance(doc, dict):
-            continue
+    # Projected, single-flight cached fallback (never pull `source` across the wire).
+    clean_slug = sanitize_analytics_text(party_slug)
+    for doc in _load_raw_all_parties():
         identifier = doc.get("_id")
         if party_id and identifier is not None and str(identifier) == party_id:
             return doc
-        if party_slug and sanitize_analytics_text(doc.get("slug")) == sanitize_analytics_text(party_slug):
+        if clean_slug and sanitize_analytics_text(doc.get("slug")) == clean_slug:
             return doc
     return None
 
@@ -1629,24 +1705,92 @@ def build_time_series_analytics(start: datetime, end: datetime, interval: str = 
     return results
 
 
+def _event_slug_candidates(doc: dict, normalized: dict) -> set[str]:
+    candidates = {(normalized.get("slug") or "").casefold()}
+    slug_source = doc.get("name") or doc.get("title")
+    if isinstance(slug_source, dict):
+        slug_source = slug_source.get("en") or slug_source.get("he")
+    fallback_slug = slugify_value(slug_source) if slug_source else ""
+    if fallback_slug:
+        candidates.add(fallback_slug.casefold())
+    slug_override = doc.get("slugOverride")
+    if slug_override:
+        candidates.add(str(slug_override).casefold())
+    explicit_slug = doc.get("slug") or doc.get("slug_en") or doc.get("slug_he")
+    if isinstance(explicit_slug, dict):
+        explicit_slug = explicit_slug.get("en") or explicit_slug.get("he")
+    if explicit_slug:
+        candidates.add(str(explicit_slug).casefold())
+    candidates.discard("")
+    return candidates
+
+
+def _get_events_bundle() -> dict:
+    """Single-flight, TTL-cached event normalization + O(1) slug index shared by
+    `all_events()`, `serialize_events()`, `find_event_by_slug()` and sitemaps/feeds.
+    Stored under `_parties_cache['__events__']` so any `_parties_cache.clear()`
+    invalidates it immediately alongside `/api/parties`."""
+    now = time.monotonic()
+    cached = _parties_cache.get("__events__")
+    if cached and now - cached["fetched_at"] < PARTIES_CACHE_TTL_SECONDS:
+        return cached
+
+    with _events_bundle_lock:
+        cached = _parties_cache.get("__events__")
+        if cached and time.monotonic() - cached["fetched_at"] < PARTIES_CACHE_TTL_SECONDS:
+            return cached
+
+        all_docs = _load_raw_all_parties()
+        public_docs: list[dict] = []
+        serialized_all: list[dict] = []
+        by_slug_public: dict[str, tuple[dict, dict]] = {}
+        by_slug_unlisted: dict[str, tuple[dict, dict]] = {}
+
+        for doc in all_docs:
+            is_hidden = listings.is_hidden(doc)
+            is_merged = doc.get("listingStatus") == "merged"
+            if not is_hidden:
+                public_docs.append(doc)
+            if is_merged:
+                continue
+            normalized = normalize_event(doc)
+            if not is_hidden:
+                serialized_all.append(normalized)
+            for cand in _event_slug_candidates(doc, normalized):
+                by_slug_unlisted.setdefault(cand, (normalized, doc))
+                if not is_hidden:
+                    by_slug_public.setdefault(cand, (normalized, doc))
+
+        serialized_all.sort(key=lambda event: (event.get("startsAt") or "", event.get("slug")))
+        serialized_upcoming = [event for event in serialized_all if event["status"] != "past"]
+
+        bundle = {
+            "all_docs": all_docs,
+            "public_docs": public_docs,
+            "serialized_all": serialized_all,
+            "serialized_upcoming": serialized_upcoming,
+            "by_slug_public": by_slug_public,
+            "by_slug_unlisted": by_slug_unlisted,
+            "fetched_at": time.monotonic(),
+        }
+        _parties_cache["__events__"] = bundle
+        return bundle
+
+
 def all_events(include_hidden: bool = False) -> list[dict]:
     """Every party as the site-facing surfaces (event API, sitemaps, feeds,
     ICS) should see it: hidden and merged listings are left out unless asked."""
     if parties_collection is None:
         return []
     try:
-        docs = list(_find_parties({}))
-    except TypeError:  # pragma: no cover - compatibility with simple stubs
-        docs = list(parties_collection.find())
+        bundle = _get_events_bundle()
     except Exception as exc:
         app.logger.error(f"Failed to fetch events: {exc}")
         return []
-    for doc in docs:
-        if "_id" in doc:
-            doc["_id"] = str(doc["_id"])
-    if not include_hidden:
-        docs = [doc for doc in docs if not listings.is_hidden(doc)]
-    return docs
+    return list(bundle["all_docs"] if include_hidden else bundle["public_docs"])
+
+
+_default_all_events = all_events
 
 
 def normalize_event(doc: dict) -> dict:
@@ -1815,6 +1959,15 @@ def aggregate_dimension(events: list[dict], key: str) -> list[dict]:
 
 
 def serialize_events(include_past: bool = True) -> list[dict]:
+    if all_events is _default_all_events:
+        if parties_collection is None:
+            return []
+        try:
+            bundle = _get_events_bundle()
+        except Exception as exc:
+            app.logger.error(f"Failed to serialize events: {exc}")
+            return []
+        return list(bundle["serialized_all"] if include_past else bundle["serialized_upcoming"])
     docs = all_events()
     serialized = [normalize_event(doc) for doc in docs]
     if not include_past:
@@ -1833,27 +1986,22 @@ def find_event_by_slug(slug: str, include_unlisted: bool = False) -> tuple[dict 
     if not slug:
         return None, None
     slug_key = slug.casefold()
+    if all_events is _default_all_events:
+        if parties_collection is None:
+            return None, None
+        try:
+            bundle = _get_events_bundle()
+        except Exception as exc:
+            app.logger.error(f"Failed to lookup event '{slug}': {exc}")
+            return None, None
+        index = bundle["by_slug_unlisted"] if include_unlisted else bundle["by_slug_public"]
+        return index.get(slug_key, (None, None))
     docs = all_events(include_hidden=include_unlisted)
     if include_unlisted:
         docs = [doc for doc in docs if doc.get("listingStatus") != "merged"]
     for doc in docs:
         normalized = normalize_event(doc)
-        candidates = {(normalized.get("slug") or "").casefold()}
-        slug_source = doc.get("name") or doc.get("title")
-        if isinstance(slug_source, dict):
-            slug_source = slug_source.get("en") or slug_source.get("he")
-        fallback_slug = slugify_value(slug_source) if slug_source else ""
-        if fallback_slug:
-            candidates.add(fallback_slug.casefold())
-        slug_override = doc.get("slugOverride")
-        if slug_override:
-            candidates.add(str(slug_override).casefold())
-        explicit_slug = doc.get("slug") or doc.get("slug_en") or doc.get("slug_he")
-        if isinstance(explicit_slug, dict):
-            explicit_slug = explicit_slug.get("en") or explicit_slug.get("he")
-        if explicit_slug:
-            candidates.add(str(explicit_slug).casefold())
-        if slug_key in candidates:
+        if slug_key in _event_slug_candidates(doc, normalized):
             return normalized, doc
     return None, None
 
@@ -2162,9 +2310,11 @@ _BOT_UA_MARKERS = (
 
 
 def _is_bot_user_agent(user_agent_str: str | None) -> bool:
-    if not user_agent_str:
+    if not isinstance(user_agent_str, str) or not user_agent_str:
         return False
-    ua = user_agent_str.lower()
+    ua = user_agent_str.strip().lower()
+    if ua == "node" or ua.startswith("node/") or "vercel" in ua or "nextjs" in ua:
+        return True
     return any(k in ua for k in _BOT_UA_MARKERS)
 
 
@@ -5935,11 +6085,12 @@ def event_detail_api(slug: str):
     if not event:
         return jsonify({"message": "Event not found."}), 404
 
-    updated, reason = persist_party_metric(original, "views") if original else (False, None)
-    if not updated and reason not in {None, "archived", "unavailable"}:
-        app.logger.warning(
-            f"Failed to increment view counter for event '{slug}': reason={reason}"
-        )
+    if original and not _is_bot_user_agent(request.headers.get("User-Agent")):
+        updated, reason = persist_party_metric(original, "views")
+        if not updated and reason not in {None, "archived", "unavailable"}:
+            app.logger.warning(
+                f"Failed to increment view counter for event '{slug}': reason={reason}"
+            )
 
     referral = default_referral_code()
     original_copy = dict(original or {})
@@ -6119,6 +6270,7 @@ def clone_party():
     try:
          res = parties_collection.insert_one(new_party)
          new_party["_id"] = str(res.inserted_id)
+         _parties_cache.clear()
          
          event_view = normalize_event(new_party)
          notify_indexers([event_view.get("canonicalUrl")])
@@ -6151,6 +6303,7 @@ def delete_party(party_id):
         result = parties_collection.delete_one({"_id": obj_id})
         if result.deleted_count == 0:
             return jsonify({"message": "Party not found."}), 404
+        _parties_cache.clear()
 
         deleted_slug = existing.get("slug")
         if redirect_to and deleted_slug and redirect_to != deleted_slug and party_redirects_collection is not None:
@@ -6741,6 +6894,7 @@ def ensure_carousel_contains_party(title: str, party_id) -> tuple[dict | None, b
             return existing, False
         try:
             carousels_collection.update_one({"_id": existing.get("_id")}, {"$push": {"partyIds": storage_id}})
+            _carousels_cache.update({"items": None, "fetched_at": 0.0})
             refreshed = carousels_collection.find_one({"_id": existing.get("_id")}) or existing
             return refreshed, True
         except Exception as exc:
@@ -6762,6 +6916,7 @@ def ensure_carousel_contains_party(title: str, party_id) -> tuple[dict | None, b
     }
     try:
         result = carousels_collection.insert_one(doc)
+        _carousels_cache.update({"items": None, "fetched_at": 0.0})
         doc["_id"] = getattr(result, "inserted_id", doc.get("_id"))
         return doc, True
     except Exception as exc:
@@ -6787,6 +6942,7 @@ def add_carousel():
         doc["order"] = last_order + 1
         result = carousels_collection.insert_one(doc)
         doc["_id"] = result.inserted_id
+        _carousels_cache.update({"items": None, "fetched_at": 0.0})
         record_admin_action("add_carousel", "carousel", str(result.inserted_id), {"title": doc.get("title")})
         return jsonify(serialize_carousel(doc)), 201
     except Exception as e:
@@ -6820,6 +6976,7 @@ def update_carousel(carousel_id):
         result = carousels_collection.update_one({"_id": obj_id}, {"$set": update_data})
         if result.matched_count == 0:
             return jsonify({"message": "Carousel not found"}), 404
+        _carousels_cache.update({"items": None, "fetched_at": 0.0})
         updated_doc = carousels_collection.find_one({"_id": obj_id}) or {}
         record_admin_action("update_carousel", "carousel", carousel_id, {"fields": list(update_data.keys())})
         return (
@@ -6899,6 +7056,7 @@ def update_carousel_parties(carousel_id):
         result = carousels_collection.update_one({"_id": obj_id}, {"$set": set_fields})
         if result.matched_count == 0:
             return jsonify({"message": "Carousel not found"}), 404
+        _carousels_cache.update({"items": None, "fetched_at": 0.0})
         updated_doc = carousels_collection.find_one({"_id": obj_id}) or {}
         record_admin_action("update_carousel_parties", "carousel", carousel_id, {"partyCount": len(normalized_ids), "manualOrder": update.manualOrder})
         return (
@@ -6918,16 +7076,32 @@ def delete_carousel(carousel_id):
         result = carousels_collection.delete_one({"_id": obj_id})
         if result.deleted_count == 0:
             return jsonify({"message": "Carousel not found."}), 404
+        _carousels_cache.update({"items": None, "fetched_at": 0.0})
         record_admin_action("delete_carousel", "carousel", carousel_id, {"title": existing.get("title")})
         return jsonify({"message": "Carousel deleted successfully!"}), 200
     except Exception as e:
         return jsonify({"message": "Error deleting carousel", "error": str(e)}), 500
 
+
+def _fetch_carousels_cached() -> list[dict]:
+    now = time.monotonic()
+    cached = _carousels_cache.get("items")
+    if cached is not None and now - _carousels_cache["fetched_at"] < PARTIES_CACHE_TTL_SECONDS:
+        return cached
+    with _carousels_cache_lock:
+        cached = _carousels_cache.get("items")
+        if cached is not None and time.monotonic() - _carousels_cache["fetched_at"] < PARTIES_CACHE_TTL_SECONDS:
+            return cached
+        items = [serialize_carousel(carousel) for carousel in carousels_collection.find().sort("order", 1)]
+        _carousels_cache.update({"items": items, "fetched_at": time.monotonic()})
+        return items
+
+
 @app.route("/api/carousels", methods=["GET"])
 @limiter.limit("100 per minute")
 def get_carousels():
     try:
-        items = [serialize_carousel(carousel) for carousel in carousels_collection.find().sort("order", 1)]
+        items = _fetch_carousels_cached()
         return json_response(items, cache_seconds=LIST_CACHE_SECONDS)
     except Exception as e:
         return jsonify({"message": "Error fetching carousels", "error": str(e)}), 500
@@ -6954,6 +7128,7 @@ def reorder_carousels():
         return jsonify({"message": "No items to reorder"}), 400
     try:
         carousels_collection.bulk_write(ops, ordered=True)
+        _carousels_cache.update({"items": None, "fetched_at": 0.0})
         record_admin_action("reorder_carousels", "carousel", None, {"orderedIds": req.orderedIds})
         return jsonify({"message": "Reordered"}), 200
     except Exception as e:
@@ -7038,6 +7213,7 @@ def rename_tag():
                 {"$set": {"tags.$[elem]": new_name}},
                 array_filters=[{"elem": old_name}],
             )
+            _parties_cache.clear()
         record_admin_action("rename_tag", "tag", tag_id_raw, {"oldName": old_name, "newName": new_name})
         return jsonify({"message": "Tag renamed"}), 200
     except Exception as exc:
@@ -7076,6 +7252,7 @@ def rename_carousel():
             {"_id": carousel["_id"]},
             {"$set": {"title": new_title}}
         )
+        _carousels_cache.update({"items": None, "fetched_at": 0.0})
         record_admin_action("rename_carousel", "carousel", carousel_id, {"oldTitle": old_title, "newTitle": new_title})
         return jsonify({"message": "Carousel renamed"}), 200
     except Exception as e:

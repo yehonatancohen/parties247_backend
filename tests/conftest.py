@@ -202,6 +202,7 @@ def _reset_backend_caches():
     yield
     import app
     app._parties_cache.clear()
+    app._carousels_cache.update({"items": None, "fetched_at": 0.0})
     app._referral_cache.update({"value": app._REFERRAL_UNSET, "fetched_at": 0.0})
     app._ranking_inputs_cache.update({"value": None, "fetched_at": 0.0})
     app._admin_analytics_cache.clear()

@@ -361,3 +361,39 @@ def test_a_different_event_down_the_street_is_not_the_same_venue():
     b = party("2", "D-TLV Bar Quest Crawl", starts="2026-10-15T22:00:00.000", lat=32.0716, lng=34.7802)
     assert 100 < listings.distance_m(a["source"], b["source"]) < 250
     assert listings.pair_level(a, b) is None
+
+
+def test_geo_classification_tags_suburban_and_regional_cities():
+    # Herzliya Marina: specific city first, greater-TLV catchment second.
+    assert listings.geo_classification({"geo": {"lat": 32.162, "lng": 34.796}}) == {
+        "region": "מרכז", "areas": ["herzliya", "tel aviv"],
+    }
+    # Petah Tikva (Bareket St):
+    assert listings.geo_classification({"geo": {"lat": 32.099, "lng": 34.863}}) == {
+        "region": "מרכז", "areas": ["petah tikva", "tel aviv"],
+    }
+    # Rishon LeZion:
+    assert listings.geo_classification({"geo": {"lat": 31.973, "lng": 34.792}}) == {
+        "region": "מרכז", "areas": ["rishon lezion", "tel aviv"],
+    }
+    # Beer Sheva & Ashdod:
+    assert listings.geo_classification({"geo": {"lat": 31.252, "lng": 34.791}}) == {
+        "region": "דרום", "areas": ["beer sheva", "south"],
+    }
+    assert listings.geo_classification({"geo": {"lat": 31.804, "lng": 34.655}}) == {
+        "region": "דרום", "areas": ["ashdod", "south"],
+    }
+    # Placeholder geo falls back to city text in derive_fields:
+    derived = listings.derive_fields({
+        "title": "PURIM HERTZELIA",
+        "address": "הרצליה, ישראל",
+        "geo": {"lat": 31.046051, "lng": 34.851612},
+    })
+    assert derived["areas"] == ["herzliya", "tel aviv"]
+    # Foreign geo with Israeli keyword in title must NOT get Israeli areas:
+    foreign = listings.derive_fields({
+        "title": "Tel Aviv DJ Night",
+        "address": "Antwerp, Belgium",
+        "geo": {"lat": 51.2194, "lng": 4.4025},
+    })
+    assert "areas" not in foreign

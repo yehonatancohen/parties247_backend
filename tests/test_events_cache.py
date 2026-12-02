@@ -192,3 +192,52 @@ def test_parties_compact_param_strips_description_for_nextjs_cache_limit(monkeyp
     assert status2 == 200
     assert "description" in full_items[0]
 
+
+def test_slugify_party_disambiguates_weekly_nights_and_preserves_suffix():
+    # Weekly party without embedded date gets 2-digit day before month-year:
+    s1 = app.slugify_party("THURSDAY JIMMYwHO X MAINsTREAM", "2026-12-03T22:30:00")
+    s2 = app.slugify_party("THURSDAY JIMMYwHO X MAINsTREAM", "2026-12-10T22:30:00")
+    assert s1 == "thursday-jimmywho-x-mainstream-03-december-2026"
+    assert s2 == "thursday-jimmywho-x-mainstream-10-december-2026"
+    assert s1 != s2
+
+    # Party that already embeds day.month in title does not stutter:
+    s3 = app.slugify_party("חמישי ברוטשילד • 10.12", "2026-12-10T22:30:00")
+    assert s3 == "chmyshy-brvtshyld-10-12-december-2026"
+
+    # Very long title trims base, never the date suffix:
+    long_slug = app.slugify_party("A " + "superparty " * 10, "2026-12-31T22:00:00")
+    assert len(long_slug) <= 80
+    assert long_slug.endswith("-31-december-2026")
+
+
+def test_allocate_unique_slug_handles_same_day_collisions(monkeypatch):
+    coll = _CountingPartiesCollection([
+        {"_id": "p1", "slug": "free-alcohol-3-12-december-2026", "canonicalUrl": "https://go-out.co/event/1"},
+    ])
+    monkeypatch.setattr(app, "parties_collection", coll)
+    assert app.allocate_unique_slug("free-alcohol-3-12-december-2026", "https://go-out.co/event/1") == "free-alcohol-3-12-december-2026"
+    assert app.allocate_unique_slug("free-alcohol-3-12-december-2026", "https://go-out.co/event/2") == "free-alcohol-3-12-december-2026-2"
+
+
+def test_shared_legacy_slug_prefers_upcoming_over_past(monkeypatch):
+    shared_slug = "thursday-jimmywho-x-mainstream-december-2026"
+    coll = _CountingPartiesCollection([
+        {"_id": "past1", "name": "Jimmy Past", "slug": shared_slug, "date": "2020-12-03T22:30:00"},
+        {"_id": "up1", "name": "Jimmy Next", "slug": shared_slug, "date": "2099-12-10T22:30:00"},
+        {"_id": "up2", "name": "Jimmy Later", "slug": shared_slug, "date": "2099-12-17T22:30:00"},
+    ])
+    monkeypatch.setattr(app, "parties_collection", coll)
+    monkeypatch.setattr(app, "settings_collection", types.SimpleNamespace(find_one=lambda q: None))
+    app._parties_cache.clear()
+
+    ev, orig = app.find_event_by_slug(shared_slug, include_unlisted=True)
+    assert ev["status"] != "past"
+    assert orig["_id"] == "up1"
+
+    flask_request = sys.modules["flask"].request
+    monkeypatch.setattr(flask_request, "args", {"slug": shared_slug})
+    rows, status, _ = app.get_parties()
+    assert status == 200
+    assert rows[0]["_id"] == "up1"
+

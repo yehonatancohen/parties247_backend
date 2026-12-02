@@ -317,6 +317,37 @@ def _km_from(lat: float, lng: float, point: tuple[float, float]) -> float:
     return (distance_m({"geo": {"lat": lat, "lng": lng}}, fake) or 0.0) / 1000
 
 
+_CITY_TEXT_RULES: tuple[tuple[str, tuple[str, ...], str | None], ...] = (
+    ("jerusalem", ("jerusalem", "ירושלים", "yerushalayim", "מבשרת ציון"), None),
+    ("haifa", ("haifa", "חיפה", "krayot", "קריות", "קרית חיים", "קרית אתא", "קרית מוצקין", "קרית ביאליק", "נשר", "טירת כרמל"), "north"),
+    ("eilat", ("eilat", "אילת", "חוות הגמלים", "camel ranch", "ערבה", "arava", "timna", "תמנע"), "south"),
+    ("rishon lezion", ("rishon lezion", "rishon le zion", "ראשון לציון", "ראשל\"צ", "ראשל״צ", "ראשלצ", "משה בקר"), "tel aviv"),
+    ("petah tikva", ("petah tikva", "petach tikva", "פתח תקווה", "פתח-תקווה"), "tel aviv"),
+    ("herzliya", ("herzliya", "herzeliya", "hertzliya", "hertzelia", "הרצליה"), "tel aviv"),
+    ("netanya", ("netanya", "נתניה"), None),
+    ("beer sheva", ("beer sheva", "be'er sheva", "beersheba", "באר שבע", "באר-שבע"), "south"),
+    ("ashdod", ("ashdod", "אשדוד"), "south"),
+    ("tiberias", ("tiberias", "טבריה", "כנרת", "kinneret"), "north"),
+)
+
+
+def city_areas_from_text(*parts: str | None) -> list[str]:
+    """Specific city keys matched in address / city / title text, with their
+    parent metro/regional bucket appended after the specific city."""
+    haystack = re.sub(r"[-_.,/|•]+", " ", " ".join(str(p or "") for p in parts)).lower()
+    haystack = re.sub(r"\s+", " ", haystack)
+    if not haystack.strip():
+        return []
+    found: list[str] = []
+    for area_key, needles, parent_bucket in _CITY_TEXT_RULES:
+        if any(needle in haystack for needle in needles):
+            if area_key not in found:
+                found.append(area_key)
+            if parent_bucket and parent_bucket not in found:
+                found.append(parent_bucket)
+    return found
+
+
 def geo_classification(source: dict | None) -> dict:
     """Region + areas from GoOut's coordinates. Returns {} when there is no
     real location or it is outside Israel, so callers fall back to the old
@@ -330,17 +361,44 @@ def geo_classification(source: dict | None) -> dict:
     if lat < 29.75:
         region, areas = "דרום", ["eilat", "south"]
     elif lat < 31.4 or (lat < 31.85 and lng < 34.95):
-        region, areas = "דרום", ["south"]
+        region = "דרום"
+        if _km_from(lat, lng, (31.252, 34.791)) <= 8.5:
+            areas = ["beer sheva", "south"]
+        elif _km_from(lat, lng, (31.804, 34.655)) <= 6.5:
+            areas = ["ashdod", "south"]
+        else:
+            areas = ["south"]
     elif lat > 32.4:
         region, areas = "צפון", ["north"]
         if _km_from(lat, lng, (32.80, 35.00)) <= 15:
             areas = ["haifa", "north"]
+        elif _km_from(lat, lng, (32.794, 35.531)) <= 10:
+            areas = ["tiberias", "north"]
     else:
         region = "מרכז"
-        if _km_from(lat, lng, (32.08, 34.80)) <= 12:
+        if _km_from(lat, lng, (32.164, 34.825)) <= 4.8:
+            areas = ["herzliya", "tel aviv"]
+        elif _km_from(lat, lng, (32.089, 34.887)) <= 4.5:
+            areas = ["petah tikva", "tel aviv"]
+        elif _km_from(lat, lng, (31.968, 34.782)) <= 4.8:
+            areas = ["rishon lezion", "tel aviv"]
+        elif _km_from(lat, lng, (32.321, 34.853)) <= 6.5:
+            areas = ["netanya"]
+        elif _km_from(lat, lng, (32.08, 34.80)) <= 12:
             areas = ["tel aviv"]
         elif _km_from(lat, lng, (31.78, 35.21)) <= 12:
             areas = ["jerusalem"]
+
+    # Enrich with specific city from GoOut's address/city text when inside Israel
+    # (e.g. West Rishon beach outside the 4.8 km center pin, or exact city label).
+    text_cities = city_areas_from_text(
+        source.get("address"),
+        source.get("englishAddress"),
+        (source.get("geo") or {}).get("city"),
+        source.get("title"),
+    )
+    if text_cities:
+        areas = list(dict.fromkeys([*text_cities, *areas]))
     return {"region": region, "areas": areas}
 
 
@@ -375,6 +433,16 @@ def derive_fields(source: dict, price_info: dict | None = None) -> dict:
         fields["region"] = geo["region"]
     if geo.get("areas"):
         fields["areas"] = geo["areas"]
+    elif not has_real_geo(source):
+        # Placeholder/missing coordinates: still tag explicit Israeli cities named in address/title.
+        text_cities = city_areas_from_text(
+            source.get("address"),
+            source.get("englishAddress"),
+            (source.get("geo") or {}).get("city"),
+            source.get("title"),
+        )
+        if text_cities:
+            fields["areas"] = text_cities
     if price_info is not None and price_info.get("verified"):
         fields["ticketPrice"] = ticket_price_from(price_info)
         fields["soldOut"] = sold_out_from(price_info)

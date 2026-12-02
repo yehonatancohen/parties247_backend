@@ -185,22 +185,60 @@ def slugify_value(value: str | None) -> str | None:
     return slug or None
 
 def slugify_party(name: str | None, date_str: str | None) -> str | None:
-    """Generate an SEO-friendly slug from party name + date (month-year)."""
+    """Generate an SEO-friendly slug from party name + date (day-month-year).
+
+    Includes the day of month whenever the party title does not already embed
+    that day+month (so weekly recurring events in the same month never collide
+    on `<name>-<month>-<year>`), and trims the base title BEFORE appending the
+    date suffix so long titles never truncate their date disambiguator.
+    """
     base = slugify_value(name)
     if not base:
         return None
+    suffix = ""
     if date_str:
         try:
             dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-            month = dt.strftime("%B").lower()   # e.g. "april"
+            month = dt.strftime("%B").lower()   # e.g. "december"
             year = str(dt.year)                 # e.g. "2026"
-            base = f"{base}-{month}-{year}"
+            has_day = bool(
+                re.search(rf"(?:^|-)(?:0?{dt.day})-(?:0?{dt.month}|{month})(?:-|$)", base)
+            )
+            suffix = f"-{month}-{year}" if has_day else f"-{dt.day:02d}-{month}-{year}"
         except Exception:
             pass
-    # Trim to 80 chars at a word boundary
-    if len(base) > 80:
-        base = base[:80].rsplit("-", 1)[0]
-    return base or None
+    max_base_len = max(20, 80 - len(suffix))
+    if len(base) > max_base_len:
+        trimmed = base[:max_base_len].rsplit("-", 1)[0]
+        base = trimmed or base[:max_base_len]
+    full = f"{base}{suffix}"
+    return full or None
+
+
+def allocate_unique_slug(base_slug: str | None, canonical_url: str | None = None) -> str | None:
+    """Ensure a newly created party never shares a slug with a different party."""
+    if not base_slug or parties_collection is None:
+        return base_slug
+    candidate = base_slug
+    counter = 2
+    while True:
+        try:
+            exists = parties_collection.find_one(
+                {"slug": candidate}, {"_id": 1, "canonicalUrl": 1, "goOutUrl": 1}
+            )
+        except TypeError:
+            exists = parties_collection.find_one({"slug": candidate})
+        except AttributeError:
+            break
+        if not exists:
+            break
+        if canonical_url and (
+            exists.get("canonicalUrl") == canonical_url or exists.get("goOutUrl") == canonical_url
+        ):
+            return candidate
+        candidate = f"{base_slug}-{counter}"
+        counter += 1
+    return candidate
 
 
 def parse_datetime(value) -> datetime | None:
@@ -1725,6 +1763,37 @@ def _event_slug_candidates(doc: dict, normalized: dict) -> set[str]:
     return candidates
 
 
+def _slug_candidate_priority(cand: str, normalized: dict, doc: dict) -> tuple:
+    """Lower tuple wins when two events share a legacy slug:
+    1. Exact stored `slugOverride`/`slug` match beats a derived title fallback.
+    2. Live/upcoming (`status != 'past'`) beats past — prevents a passed week's
+       event from 308-redirecting an active sibling with the same month slug.
+    3. Nearest upcoming first; among past-only matches, most recent past first.
+    """
+    explicit = str(doc.get("slugOverride") or doc.get("slug") or "").casefold()
+    exact_rank = 0 if explicit == cand else 1
+    is_past = normalized.get("status") == "past"
+    past_rank = 1 if is_past else 0
+    dt = parse_datetime(normalized.get("startsAt") or doc.get("date") or doc.get("startsAt"))
+    ts = dt.timestamp() if dt else (0.0 if is_past else float("inf"))
+    time_rank = -ts if is_past else ts
+    return (exact_rank, past_rank, time_rank)
+
+
+def _store_best_slug_match(
+    index: dict[str, tuple[dict, dict]],
+    priorities: dict[str, tuple],
+    cand: str,
+    normalized: dict,
+    doc: dict,
+) -> None:
+    prio = _slug_candidate_priority(cand, normalized, doc)
+    prev = priorities.get(cand)
+    if prev is None or prio < prev:
+        index[cand] = (normalized, doc)
+        priorities[cand] = prio
+
+
 def _get_events_bundle() -> dict:
     """Single-flight, TTL-cached event normalization + O(1) slug index shared by
     `all_events()`, `serialize_events()`, `find_event_by_slug()` and sitemaps/feeds.
@@ -1745,6 +1814,8 @@ def _get_events_bundle() -> dict:
         serialized_all: list[dict] = []
         by_slug_public: dict[str, tuple[dict, dict]] = {}
         by_slug_unlisted: dict[str, tuple[dict, dict]] = {}
+        prio_public: dict[str, tuple] = {}
+        prio_unlisted: dict[str, tuple] = {}
 
         for doc in all_docs:
             is_hidden = listings.is_hidden(doc)
@@ -1757,9 +1828,9 @@ def _get_events_bundle() -> dict:
             if not is_hidden:
                 serialized_all.append(normalized)
             for cand in _event_slug_candidates(doc, normalized):
-                by_slug_unlisted.setdefault(cand, (normalized, doc))
+                _store_best_slug_match(by_slug_unlisted, prio_unlisted, cand, normalized, doc)
                 if not is_hidden:
-                    by_slug_public.setdefault(cand, (normalized, doc))
+                    _store_best_slug_match(by_slug_public, prio_public, cand, normalized, doc)
 
         serialized_all.sort(key=lambda event: (event.get("startsAt") or "", event.get("slug")))
         serialized_upcoming = [event for event in serialized_all if event["status"] != "past"]
@@ -1999,11 +2070,16 @@ def find_event_by_slug(slug: str, include_unlisted: bool = False) -> tuple[dict 
     docs = all_events(include_hidden=include_unlisted)
     if include_unlisted:
         docs = [doc for doc in docs if doc.get("listingStatus") != "merged"]
+    best_pair: tuple[dict, dict] | None = None
+    best_prio: tuple | None = None
     for doc in docs:
         normalized = normalize_event(doc)
         if slug_key in _event_slug_candidates(doc, normalized):
-            return normalized, doc
-    return None, None
+            prio = _slug_candidate_priority(slug_key, normalized, doc)
+            if best_prio is None or prio < best_prio:
+                best_pair = (normalized, doc)
+                best_prio = prio
+    return best_pair or (None, None)
 
 
 def unique_dates(events: list[dict]) -> list[dict]:
@@ -6175,8 +6251,12 @@ def add_party():
         party_data = scrape_party_details(url)
         referral = req.referralCode or default_referral_code()
         apply_default_referral(party_data, referral)
-        party_data.setdefault("slug", slugify_party(party_data.get("name"), party_data.get("date")))
         canonical = party_data["canonicalUrl"]
+        if not party_data.get("slug"):
+            party_data["slug"] = allocate_unique_slug(
+                slugify_party(party_data.get("name"), party_data.get("date")),
+                canonical_url=canonical,
+            )
         party_db_id, created = upsert_party_doc(
             party_data, {"$or": [{"canonicalUrl": canonical}, {"goOutUrl": canonical}]}
         )
@@ -6460,11 +6540,19 @@ def get_parties():
         # event page falls back to this when the slug is not in the list.
         slug_param = (request.args.get("slug") or "").strip()
         if slug_param:
-            match = [
-                _public_party(party) for party in _fetch_parties_cached(query, include_hidden=True)
-                if party.get("slug") == slug_param and party.get("listingStatus") != "merged"
+            slug_key = slug_param.casefold()
+            candidates = [
+                party for party in _fetch_parties_cached(query, include_hidden=True)
+                if (party.get("slug") or "").casefold() == slug_key and party.get("listingStatus") != "merged"
             ]
-            return json_response(match[:1], cache_seconds=PARTIES_CACHE_TTL_SECONDS)
+            if len(candidates) > 1:
+                candidates.sort(
+                    key=lambda p: _slug_candidate_priority(
+                        slug_key, {"status": derive_status(p), "startsAt": p.get("startsAt") or p.get("date")}, p
+                    )
+                )
+            match = [_public_party(party) for party in candidates[:1]]
+            return json_response(match, cache_seconds=PARTIES_CACHE_TTL_SECONDS)
 
         # Iterate and apply Python-side Date logic (Cleaning/Upcoming/Date Match).
         # cached_docs is shared across requests/threads — read-only here.
@@ -7930,25 +8018,30 @@ def classify_party_data(title: str, description: str, location: str) -> dict:
     def _any(kws):
         return any(k in geo_text for k in kws) or any(k in full_norm for k in kws)
 
+    ordered_areas = listings.city_areas_from_text(location, title)
+    def _add_area(area_name: str):
+        if area_name not in ordered_areas:
+            ordered_areas.append(area_name)
+
     if _geo(tel_aviv_kw):
-        areas.add("tel aviv")
+        _add_area("tel aviv")
     if _geo(jerusalem_kw):
-        areas.add("jerusalem")
+        _add_area("jerusalem")
     if _geo(haifa_kw):
-        areas.add("haifa")
-        areas.add("north")
+        _add_area("haifa")
+        _add_area("north")
     if _geo(eilat_kw):
-        areas.add("eilat")
-        areas.add("south")
-    if "haifa" not in areas and _any(north_kw):
-        areas.add("north")
-    if "eilat" not in areas and _any(south_kw):
-        areas.add("south")
+        _add_area("eilat")
+        _add_area("south")
+    if "haifa" not in ordered_areas and _any(north_kw):
+        _add_area("north")
+    if "eilat" not in ordered_areas and _any(south_kw):
+        _add_area("south")
 
     return {
         "audiences": list(audiences),
         "musicGenres": list(genres),
-        "areas": list(areas)
+        "areas": ordered_areas,
     }
 
 # --- Token verify ---
@@ -8020,7 +8113,11 @@ def _approve_pending(pending_id: str, edits: dict | None = None):
         return jsonify({"message": "Not found or already processed."}), 404, None, None
 
     party_data = {**doc.get("party_data", {}), **(edits or {})}
-    party_data.setdefault("slug", slugify_party(party_data.get("name"), party_data.get("date")))
+    if not party_data.get("slug"):
+        party_data["slug"] = allocate_unique_slug(
+            slugify_party(party_data.get("name"), party_data.get("date")),
+            canonical_url=party_data.get("canonicalUrl") or party_data.get("goOutUrl"),
+        )
     try:
         party_db_id, _created = upsert_party_doc(party_data)
         pending_update = {"status": "approved", "approved_at": datetime.now(timezone.utc)}

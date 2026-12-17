@@ -397,3 +397,22 @@ def test_geo_classification_tags_suburban_and_regional_cities():
         "geo": {"lat": 51.2194, "lng": 4.4025},
     })
     assert "areas" not in foreign
+
+
+def test_a_region_pin_is_not_a_shared_venue():
+    # 2026-12-16: HALTURA, "N.Y.E FREE COCKTAILS" and "RISHPON FARM N.Y.E" (three producers)
+    # all carried GoOut's "השרון" centre pin and were merged into one party.
+    pin = {"lat": 32.3235643, "lng": 34.9286096}
+    a = party("1", "NEW YEARS EVE • HALTURA • 31.12", starts="2026-12-31T22:00:00.000",
+              address="השרון, ישראל", englishAddress="Sharon, Israël", blurhash="A1", **pin)
+    b = party("2", "N.Y.E FREE COCKTAILS & CHAMPAGNE 31.12🍸", starts="2026-12-31T22:00:00.000",
+              address="HaSharon, Israël", englishAddress="HaSharon, Israel", blurhash="B2", **pin)
+    c = party("3", "RISHPON FARM N.Y.E 2026🏇", starts="2026-12-31T22:30:00.000",
+              address="מושב רשפון,ישראל", englishAddress="Rishpon, Israël", blurhash="C3", **pin)
+    assert not listings.is_exact_venue(a["source"]) and listings.is_exact_venue(c["source"])
+    pairs = listings.find_duplicate_pairs([a, b, c])
+    assert all(p["level"] != "certain" for p in pairs)
+    # A real street address at the same pin is still one door.
+    d = party("4", "NIGHT A", address="Rothschild 19, Tel Aviv")
+    e = party("5", "NIGHT B", address="Rothschild 19, Tel Aviv")
+    assert listings.pair_level(d, e)["level"] == "certain"

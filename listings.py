@@ -160,6 +160,32 @@ def has_real_geo(source: dict | None) -> bool:
     return not (abs(lat - PLACEHOLDER_GEO[0]) < 1e-4 and abs(lng - PLACEHOLDER_GEO[1]) < 1e-4)
 
 
+# Addresses that name only a region or the country. GoOut then pins the
+# region's centre (e.g. "השרון" -> 32.3236,34.9286), so unrelated parties in
+# the same region share one exact pin. Found 2026-12-16: three different
+# Sylvester parties by three producers were merged into one because all three
+# said "השרון". Such a pin locates a region, not a door.
+_REGION_ONLY_WORDS = {
+    "השרון", "שרון", "hasharon", "sharon", "ישראל", "israel", "israël",
+    "מרכז", "המרכז", "center", "central", "צפון", "הצפון", "north",
+    "דרום", "הדרום", "south", "גוש דן", "gush dan",
+}
+
+
+def is_exact_venue(source: dict | None) -> bool:
+    """True when the pin marks a real venue: a real location whose address is
+    more than a region or country name."""
+    source = source or {}
+    if not has_real_geo(source):
+        return False
+    for field in ("address", "englishAddress"):
+        parts = [re.sub(r"\s+", " ", p).strip().lower() for p in re.split(r"[,،]", source.get(field) or "")]
+        parts = [p for p in parts if p]
+        if parts and all(p in _REGION_ONLY_WORDS for p in parts):
+            return False
+    return True
+
+
 def parse_source(event: dict, tiers=None, og_image: str | None = None, fetched_at: str | None = None) -> dict:
     """Trim a GoOut `pageProps.event` (+ optional loadEventTickets tiers) down
     to the snapshot stored on the party as `source`. `tiers` omitted/None keeps
@@ -611,7 +637,8 @@ def pair_level(a: dict, b: dict) -> dict | None:
     # Same venue at the same hour is one party sold under two names (by two
     # promoters, or by one promoter under two brands). Owner decision
     # 2026-10-10: merge these without asking; an undo is remembered.
-    if hours <= 1.0 and distance is not None and distance <= SAME_VENUE_METERS:
+    if (hours <= 1.0 and distance is not None and distance <= SAME_VENUE_METERS
+            and is_exact_venue(sa) and is_exact_venue(sb)):
         return {"level": "certain", **info}
     if near and similarity >= 0.6:
         return {"level": "possible", **info}
